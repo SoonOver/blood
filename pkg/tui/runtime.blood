@@ -69,7 +69,7 @@ pub struct Runtime<Msg> {
     /// Kept independent of `out_inline_rows` / `out_written_from` so later un-flushed re-encodes
     /// (e.g. title/cursor metadata followed by an unchanged render) cannot erase a pending shrink.
     priv pending_inline_rows: u16 = 0u16,
-    priv last_hover_owner_id: u64 = 0u64,
+    priv last_hover_owner_id: Option<ui.tokens.Id> = .None,
     priv host: HostState,
     priv canvas: CanvasScratch,
 }
@@ -171,7 +171,7 @@ pub fn Runtime.set_mode<Msg>(mut rt: Runtime<Msg>, mode: ui.tokens.Theme) {
     }
     rt.theme = Theme.from(mode, rt.caps.color, rt.ground)
     terminal.encoder_follow(mut rt.enc, terminal.look_from_caps(rt.caps, mode))
-    rt.dirty = true; rt.layout_dirty = true
+    rt.mark_dirty()
 }
 
 /// Enables or disables tracking terminal background reports (`Event.Background`).
@@ -185,7 +185,7 @@ pub fn Runtime.set_theme<Msg>(mut rt: Runtime<Msg>, theme: Theme) {
     host_set_custom_palette(mut rt, true)
     rt.theme = theme.clone()
     rt.mode = theme.mode
-    rt.dirty = true; rt.layout_dirty = true
+    rt.mark_dirty()
 }
 
 /// Returns a clone of the active semantic theme (zero heap allocations).
@@ -237,24 +237,16 @@ pub fn Runtime.clear_hover<Msg>(mut rt: Runtime<Msg>) {
     reset_hover(mut rt)
 }
 
-/// Returns the laid-out outer rectangle of the node matching `id`, if present.
+/// Returns the laid-out (unclipped, untranslated solved) outer rectangle of the node matching
+/// `id`, if present.
 pub fn Runtime.node_rect<Msg>(rt: Runtime<Msg>, id: ui.tokens.Id) -> Option<ui.tokens.Area> {
-    let node = rt.view.decl.find(id)
-    if node != tui.engine.NO_NODE && node.to_u64() < rt.laid.rect.len() {
-        .Some(rt.laid.rect[node.to_u64()])
-    } else {
-        .None
-    }
+    lookup_node_rect(rt.view.decl, rt.laid, id)
 }
 
-/// Returns the laid-out inner rectangle of the node matching `id`, if present.
+/// Returns the laid-out (unclipped, untranslated solved) inner rectangle of the node matching
+/// `id`, if present.
 pub fn Runtime.node_inner_rect<Msg>(rt: Runtime<Msg>, id: ui.tokens.Id) -> Option<ui.tokens.Area> {
-    let node = rt.view.decl.find(id)
-    if node != tui.engine.NO_NODE && node.to_u64() < rt.laid.inner.len() {
-        .Some(rt.laid.inner[node.to_u64()])
-    } else {
-        .None
-    }
+    lookup_node_inner_rect(rt.view.decl, rt.laid, id)
 }
 
 /// Returns the laid-out outer rectangle of node index `node`, if in bounds.
@@ -347,7 +339,7 @@ pub fn Runtime.set_title<Msg>(mut rt: Runtime<Msg>, title: str) {
     rt.meta_dirty = rt.meta_dirty | META_TITLE
     host_mark_meta_dirty(mut rt, META_TITLE)
     rt.out_meta_mask = rt.out_meta_mask & (0xff ^ META_TITLE)
-    rt.dirty = true; rt.layout_dirty = true
+    rt.mark_dirty()
 }
 
 /// Sets the OSC 9;4 progress state (written once on the next encoded frame, and retained for
@@ -357,7 +349,7 @@ pub fn Runtime.set_progress<Msg>(mut rt: Runtime<Msg>, p: terminal.ProgressState
     rt.meta_dirty = rt.meta_dirty | META_PROGRESS
     host_mark_meta_dirty(mut rt, META_PROGRESS)
     rt.out_meta_mask = rt.out_meta_mask & (0xff ^ META_PROGRESS)
-    rt.dirty = true; rt.layout_dirty = true
+    rt.mark_dirty()
 }
 
 /// Sets the DECSCUSR cursor shape (written once on the next encoded frame).
@@ -365,12 +357,13 @@ pub fn Runtime.set_cursor_shape<Msg>(mut rt: Runtime<Msg>, s: terminal.CursorSha
     rt.cursor_shape = s
     rt.meta_dirty = rt.meta_dirty | META_CURSOR
     rt.host_cursor_dirty = true
-    rt.dirty = true; rt.layout_dirty = true
+    rt.mark_dirty()
 }
 
 /// Marks the runtime dirty so the next loop iteration renders.
 pub fn Runtime.mark_dirty<Msg>(mut rt: Runtime<Msg>) {
-    rt.dirty = true; rt.layout_dirty = true
+    rt.dirty = true
+    rt.layout_dirty = true
 }
 
 /// Whether the runtime needs another frame.
