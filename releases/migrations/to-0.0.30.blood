@@ -13,6 +13,10 @@
 //   non-AArch64 targets keep their existing Clang 16+ floor. On Debian 12
 //   arm64, install `clang-19` and `lld-19` (or set `BLOOD_CC` to a supported
 //   Clang 18+ binary).
+// - `tls.Session.seal` / `tls.Session.seal_pair`: the `requires` capacity precondition is
+//   gone; a buffer without room for the sealed records now returns
+//   `Error.Protocol { rule: InternalError, .. }` and appends nothing instead of trapping
+//   on the heap budget. Callers may drop their own capacity guarantees.
 // - `pkg/grammar`: tag-dispatch compilation now enforces cumulative
 //   per-grammar limits of 65,536 states and 262,144 suffixes, returning
 //   `ERR_LIMIT` (`BG_ERR_LIMIT` in the C API) when exceeded (for example, on

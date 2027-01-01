@@ -1329,6 +1329,12 @@ pub const http.LOOPBACK: u32 = 2130706433;
 /// or in a container.
 pub const http.ANY_ADDR: u32 = 0;
 
+/// IPv6 loopback (`::1`): bind via `listen_on_addr` or `ServeOptions.bind`.
+pub const http.LOOPBACK_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.LOCALHOST;
+
+/// IPv6 unspecified (`::`): every IPv6 interface, dual-stack when `v6_only` is `false`.
+pub const http.ANY_ADDR_V6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.UNSPECIFIED;
+
 /// Serve a raw handler over a borrowed listener, including a listener from
 /// `listen_reuseport`. Runs until the task scope around it is cancelled. Every exit releases all accepted
 /// sockets and the poller.
@@ -1359,9 +1365,24 @@ pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoEr
 /// Listens on `addr:port`, `addr` an IPv4 address in host byte order: `ANY_ADDR` takes every
 /// interface, so a server behind a proxy or in a container is reachable from outside this machine.
 pub fn listen_on(addr: u32, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_on_addr(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port))?
+}
+
+/// Listens on `addr` (IPv4 or IPv6, port included; `0` takes a free port).
+pub fn listen_on_addr(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: SHARD_BACKLOG })?
+}
+
+/// Listens on `[::1]:port`.
+pub fn listen_v6(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_on_addr(std.sys.SocketAddr.localhost_v6(port))?
+}
+
+/// Listens on `[::]:port`; `dual_stack` also accepts IPv4-mapped IPv6 clients.
+pub fn listen_any_v6(port: u16, dual_stack: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     std.sys.Net.listen(
-        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port),
-        std.sys.ListenOptions { backlog: SHARD_BACKLOG },
+        std.sys.SocketAddr.unspecified_v6(port),
+        std.sys.ListenOptions { backlog: SHARD_BACKLOG, v6_only: Option.Some(!dual_stack) },
     )?
 }
 
@@ -1504,6 +1525,11 @@ pub struct ServeOptions {
     pub max_conns: u64 = MAX_CONNS,
     pub tick_ms: Option<u64> = Option.None,
     pub drain_ms: u64 = 5000,
+    /// Serve over native TLS 1.3 when true; plain HTTP when false.
+    pub tls: bool = false,
+    /// Bind override (IPv4 or IPv6, e.g. `[::1]` or dual-stack `[::]`); its port is replaced by
+    /// the `serve_with` port argument. `None` binds `addr`.
+    pub bind: Option<std.sys.SocketAddr> = Option.None,
 }
 
 /// What a server answers on its periodic turn: `TickAction.Continue` keeps serving,

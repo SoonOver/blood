@@ -4308,9 +4308,10 @@ priv fn bt_take_slice(xs: [u8]) -> u64 { xs.len() }
 
 priv fn bt_flip_first(mut xs: [u8], v: u8) { xs[0] = v }
 
-priv fn bt_spare_at_least(b: std.bytes.Bytes, need: u64) -> u64
-    requires b.cap() - b.len() >= need {
-    b.cap() - b.len()
+priv fn bt_spare_at_least(b: std.bytes.Bytes, need: u64) -> u64 {
+    let spare: u64 = b.cap() - b.len()
+    assert spare >= need
+    spare
 }
 
 test "Bytes and Option<Bytes> match Vec<u8> layout, auto-borrow, and bulk const pushes" {
@@ -4328,10 +4329,10 @@ test "Bytes and Option<Bytes> match Vec<u8> layout, auto-borrow, and bulk const 
     assert some_empty is .Some
     let b = std.bytes.Bytes.new()
     b.push_str("abc")
-    assert bt_take_slice(b) == 3u64
-    bt_flip_first(mut b, 'A')
+    assert bt_take_slice(b.view_of()) == 3u64
+    bt_flip_first(mut b.slice_mut(0u64, b.len()), 'A')
     let bv: view std.bytes.Bytes = b
-    assert bv == b"Abc"
+    assert bv.view_of().eq(b"Abc")
     let some_b: Option<std.bytes.Bytes> = .Some(move b)
     let .Some(back) = move some_b else {
         assert false

@@ -653,25 +653,27 @@ priv fn hs_seal_pair_direct(mut t: TrafficState, head: [u8], body: [u8], mut tx:
 /// Appends `plain` as application_data records (§5.1), a new record every `RECORD_MAX_PLAIN`
 /// bytes; an empty `plain` appends nothing. When the write key is spent (`HalfConn.is_spent`), a KeyUpdate with
 /// update_not_requested goes out first under the old key, and the write secret and key move on
-/// (§4.6.3, §7.2). Allocates nothing: `tx` must already have room, and the trap for a caller
-/// that forgets is `heap_budget_exceeded`. A failed session seals nothing and returns the same
+/// (§4.6.3, §7.2). Allocates nothing: when `tx` lacks room for the sealed records it returns
+/// `InternalError` and appends nothing. A failed session seals nothing and returns the same
 /// typed error as `open`: its keys no longer exist. Application data appended here clears the
 /// queued-KeyUpdate note: an answer behind it is no longer the tail a peer's next request would
 /// extend, so the next request queues a fresh answer instead of going unanswered.
 @budget(max_heap_allocs: 0)
-pub fn Session.seal(mut s: Session, plain: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error>
-    requires tx.cap() - tx.len() >= sealed_len(plain.len) {
+pub fn Session.seal(mut s: Session, plain: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error> {
     s.seal_pair(plain, "", mut tx)
 }
 
 /// Coalesces `head` and `body` across `RECORD_MAX_PLAIN` application_data records without
 /// allocating or copying plaintext into intermediate buffers, hoisting AES bit-plane and GHASH
-/// expansion once across all records of the call.
+/// expansion once across all records of the call. When `tx` lacks room for the sealed records
+/// it returns `InternalError` and appends nothing.
 @budget(max_heap_allocs: 0)
-pub fn Session.seal_pair(mut s: Session, head: [u8], body: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error>
-    requires tx.cap() - tx.len() >= sealed_len(head.len + body.len) {
+pub fn Session.seal_pair(mut s: Session, head: [u8], body: [u8], mut tx: std.bytes.Bytes) -> Result<(), Error> {
     if hs_dead(s.state) { return Result.Err(Error.Protocol { rule: Rule.SeqOverflow, at: Phase.Connected }) }
     if head.len + body.len == 0 { return Result.Ok(()) }
+    if tx.cap() - tx.len() < sealed_len(head.len + body.len) {
+        return Result.Err(Error.Protocol { rule: Rule.InternalError, at: Phase.Connected })
+    }
     // ChaCha20-Poly1305 and hardware AES-GCM seal directly without hoisted software stack tables.
     if half_uses_direct_seal(s.state.write) {
         hs_seal_pair_direct(mut s.state, head, body, mut tx)

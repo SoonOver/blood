@@ -1,0 +1,132 @@
+/// Happy Eyeballs (RFC 8305) dialing: prefer IPv6, fall back to IPv4.
+namespace http
+
+/// Stable-reorders `addrs` with IPv6 first, preserving order within each family.
+pub fn http.race_order(addrs: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    for a in addrs {
+        if a.is_v6() { out.push(a) }
+    }
+    for a in addrs {
+        if !a.is_v6() { out.push(a) }
+    }
+    out
+}
+
+/// Starts a non-blocking connect to every address, then returns the first that connects.
+pub fn http.dial_race(addrs: Vec<std.sys.SocketAddr>, deadline_ns: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if addrs.len() == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "dial_race: no addresses")
+    }
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let pending: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let last: Option<std.sys.IoError> = Option.None
+    for addr in http.race_order(addrs) {
+        let started: Option<std.os.TcpConnectStart> = try {
+            Option.Some { value: std.sys.Net.connect_start(addr)? }
+        } catch {
+            err => {
+                last = Option.Some(err)
+                Option.None
+            },
+        }
+        let .Some(start) = started else { continue }
+        match start {
+            .Connected { fd } => {
+                for other in move pending {
+                        std.sys.Net.close_quiet(move other)
+                    }
+                return fd
+            },
+            .InProgress { fd } => {
+                let raw: i32 = fd.borrow().raw_fd()
+                if raw >= 0 {
+                    let reg: Option<std.sys.IoError> = try {
+                        std.sys.Poll.register(
+                            mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Writable),
+                        )?
+                        Option.None
+                    } catch {
+                        err => Option.Some(err),
+                    }
+                    if reg is .Some(err) {
+                        last = Option.Some(err)
+                        std.sys.Net.close_quiet(fd)
+                        continue
+                    }
+                }
+                pending.push_linear(move fd)
+            },
+        }
+    }
+    if pending.len() == 0 {
+        for other in move pending {
+            std.sys.Net.close_quiet(move other)
+        }
+        fail last ?? std.sys.io(std.sys.IoKind.Invalid, "dial_race: no addresses")
+    }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            for other in move pending {
+                        std.sys.Net.close_quiet(move other)
+                    }
+            fail std.sys.io(std.sys.IoKind.TimedOut, "dial_race: deadline")
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.new()
+        let waited: Option<std.sys.IoError> = try {
+            let _n: u64 = std.sys.Poll.wait(mut poll, mut events, Option.Some(deadline_ns - now))?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        if waited is .Some(wait_err) {
+            for other in move pending {
+                        std.sys.Net.close_quiet(move other)
+                    }
+            fail wait_err
+        }
+        let n: u64 = events.len()
+        if n == 0 { continue }
+        for ev in events {
+            let raw: u64 = ev.token.raw
+            let idx: u64 = 0u64
+            let found: bool = for fd in pending {
+                if fd.borrow().raw_fd().to_u64() == raw {
+                    break true
+                }
+                idx += 1
+                false
+            } else { false }
+            if !found { continue }
+            let removed: Result<std.os.Fd, std.NotFound> = try pending.swap_remove(idx)
+            let .Ok(fd) = removed else { continue }
+            let finished: Option<std.sys.IoError> = try {
+                std.sys.Net.connect_finish(fd)?
+                Option.None
+            } catch {
+                err => Option.Some(err),
+            }
+            match finished {
+                .None => {
+                    for other in move pending {
+                        std.sys.Net.close_quiet(move other)
+                    }
+                    return fd
+                },
+                .Some(err) => {
+                    last = Option.Some(err)
+                    std.sys.Net.close_quiet(move fd)
+                    if pending.len() == 0 {
+                        for other in move pending {
+                        std.sys.Net.close_quiet(move other)
+                    }
+                        fail last ?? std.sys.io(std.sys.IoKind.Invalid, "dial_race: all failed")
+                    }
+                },
+            }
+        }
+    }
+}

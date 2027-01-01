@@ -77,7 +77,7 @@ priv layer StopAfterTwoTicks(handle: ServerHandle): Ticker {
 }
 
 priv fn duplex_bytes_eq(b: std.bytes.Bytes, want: str) -> bool {
-    match (try std.bytes.to_str(b)) {
+    match (try b.to_str()) {
         .Ok(s) => s == want,
         .Err(_) => false,
     }

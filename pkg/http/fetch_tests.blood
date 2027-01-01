@@ -1303,7 +1303,7 @@ priv layer FetchDialCancelClock(
 }
 
 test "fetch_dial splits remaining connect timeout across dialable addresses" {
-    provide { FetchDialCtrlMem, std.sys.Clock.Test } {
+    provide { FetchDialCtrlMem, std.sys.Clock.Test, std.sys.Poll.Live } {
         provide { FetchDialNet } {
             let ms: u64 = 1_000_000u64
             let deadline: u64 = 100u64 * ms
@@ -1389,7 +1389,7 @@ test "fetch_dial splits remaining connect timeout across dialable addresses" {
 }
 
 test "fetch_dial dials IPv6, falls back across families, and fetch_addresses blocks private IPv6" {
-    provide { FetchDialCtrlMem, std.sys.Clock.Test } {
+    provide { FetchDialCtrlMem, std.sys.Clock.Test, std.sys.Poll.Live } {
         provide { FetchDialNet } {
             let ms: u64 = 1_000_000u64
             let deadline: u64 = 100u64 * ms
@@ -1458,7 +1458,7 @@ test "fetch_dial prefers Cancelled over Timeout when cancelled during Clock.now"
         std.sync.Shared.release<std.sync.WaitFlag>(move fire)
         std.sync.Shared.release_mutex<FetchDialCancelGate>(move gate)
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, FetchDialCtrlMem, std.sys.Clock.Test } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FetchDialCtrlMem, std.sys.Clock.Test, std.sys.Poll.Live } {
         provide { FetchDialNet } {
             // Uncancelled: at the deadline, splitting fails Timeout without dialing.
             FetchDialCtrl.reset()

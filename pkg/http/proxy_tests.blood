@@ -1,0 +1,93 @@
+/// Tests for `dial_race.blood` and `proxy.blood`: race ordering, IPv6 listeners, PROXY
+/// protocol codecs, SOCKS5/CONNECT codecs, and Alt-Svc parsing.
+namespace http
+
+test "race_order puts IPv6 first, stable within family" {
+    let v4a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(80u16)
+    let v6a: std.sys.SocketAddr = std.sys.SocketAddr.localhost_v6(80u16)
+    let v4b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(81u16)
+    let out: Vec<std.sys.SocketAddr> = http.race_order([v4a, v6a, v4b])
+    assert out.len() == 3u64 && out[0] == v6a && out[1] == v4a && out[2] == v4b
+}
+
+test "proxy v1 and v2 round-trip IPv4 and IPv6" {
+    let info4: ProxyInfo = ProxyInfo {
+        src: std.sys.SocketAddr.parse("192.0.2.1:1234")?,
+        dst: std.sys.SocketAddr.parse("198.51.100.2:443")?,
+        command: ProxyCommand.Proxy,
+    }
+    assert http.proxy_v1_decode(http.proxy_v1_encode(info4).view_of()) == Option.Some(info4)
+    assert http.proxy_v2_decode(http.proxy_v2_encode(info4).view_of()) == Option.Some(info4)
+    let info6: ProxyInfo = ProxyInfo {
+        src: std.sys.SocketAddr.parse("[2001:db8::1]:1234")?,
+        dst: std.sys.SocketAddr.parse("[2001:db8::2]:443")?,
+        command: ProxyCommand.Proxy,
+    }
+    assert http.proxy_v1_decode(http.proxy_v1_encode(info6).view_of()) == Option.Some(info6)
+    assert http.proxy_v2_decode(http.proxy_v2_encode(info6).view_of()) == Option.Some(info6)
+    assert http.proxy_v1_decode(b"PROXY TCP4 nope\r\n") == Option.None
+    assert http.proxy_v2_decode(b"garbage-garbage!") == Option.None
+    let local: ProxyInfo = ProxyInfo {
+        src: std.sys.SocketAddr.unspecified(0u16),
+        dst: std.sys.SocketAddr.unspecified(0u16),
+        command: ProxyCommand.Local,
+    }
+    assert http.proxy_v2_decode(http.proxy_v2_encode(local).view_of()) == Option.Some(local)
+}
+
+test "socks5 request and reply codecs" {
+    let target: std.sys.SocketAddr = std.sys.SocketAddr.parse("93.184.216.34:80")?
+    let req: std.bytes.Bytes = http.socks5_connect_request(target)
+    assert req.view_of().eq([5u8, 1u8, 0u8, 1u8, 93u8, 184u8, 216u8, 34u8, 0u8, 80u8])
+    let reply: [u8; 10] = [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0x1fu8, 0x90u8]
+    let parsed: Option<(Socks5Reply, u64)> = http.socks5_parse_reply(reply)
+    assert parsed == Option.Some((Socks5Reply { rep: 0u8, bound: std.sys.SocketAddr.localhost(8080u16) }, 10u64))
+    assert http.socks5_parse_reply(b"\x05\x00") == Option.None
+}
+
+test "connect request brackets IPv6 and response check" {
+    let req: std.bytes.Bytes = http.connect_request("example.com", 443u16)
+    assert req.view_of().starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n")
+    let req6: std.bytes.Bytes = http.connect_request("::1", 443u16)
+    assert req6.view_of().starts_with(b"CONNECT [::1]:443 HTTP/1.1\r\n")
+    assert http.connect_response_ok(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    assert !http.connect_response_ok(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+}
+
+test "alt-svc parsing" {
+    let alts: Vec<AltSvc> = http.parse_alt_svc("h2=\"alt.example.com:8443\"; ma=3600, h3=\":443\"")
+    assert alts.len() == 2u64
+    assert alts[0].protocol == "h2" && alts[0].host == "alt.example.com" && alts[0].port == 8443u16
+    assert alts[1].protocol == "h3" && alts[1].host == "" && alts[1].port == 443u16
+    assert http.parse_alt_svc("clear").len() == 0u64
+    assert http.parse_alt_svc("garbage").len() == 0u64
+}
+
+test "IPv6 loopback listener accepts a raced dial" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener_fd: std.os.Fd = http.listen_v6(0u16)?
+        defer std.sys.Net.close_quiet(move listener_fd)
+        let port: u16 = std.sys.Net.local_port(listener_fd)?
+        assert port != 0u16
+        let dead: std.sys.SocketAddr = std.sys.SocketAddr.localhost_v6(1u16)
+        let live: std.sys.SocketAddr = std.sys.SocketAddr.localhost_v6(port)
+        let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+        let fd: std.os.Fd = http.dial_race([dead, live], deadline)?
+        defer std.sys.Net.close_quiet(move fd)
+        let server: std.os.Fd = std.sys.Net.accept(listener_fd)?
+        defer std.sys.Net.close_quiet(move server)
+    }
+}
+
+test "BoundServer binds IPv6 via ServerConfig.bind" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Net.Live } {
+        let (server, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig { bind: Option.Some(std.sys.SocketAddr.localhost_v6(0u16)), port: 0u16 })?
+        let addr: BoundAddr = handle.addr()
+        assert addr.port() != 0u16
+        assert addr is BoundAddr.Tcp6 { .. }
+        BoundServer.close(move server)
+        handle.release()
+    }
+}
