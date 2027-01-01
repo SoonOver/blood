@@ -1125,7 +1125,46 @@ priv fn fetch_attempt_deadline(deadline: u64, remaining_addrs: u64) -> u64 needs
 /// Dials the first address that connects, splitting the remaining connect time across the
 /// remaining dialable addresses and stopping immediately on cancellation or once the overall
 /// `deadline` expires.
-priv fn http.fetch_dial(addrs: Vec<str>, port: u16, host: str, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { http.FetchError } {
+priv fn http.fetch_dial(addrs: Vec<str>, port: u16, host: str, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError } {
+    fetch_check_cancel()?
+    let sock_addrs: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    for a in addrs {
+        let ip: Option<std.sys.IpAddr> = match http.parse_ip(a) {
+            .Some { value: http.Ip.V4 { addr: v4 } } => Option.Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(v4))),
+            .Some { value: http.Ip.V6 { hi, lo } } => Option.Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr { hi, lo })),
+            .None => Option.None,
+        }
+        if ip is .Some(ip_value) {
+            sock_addrs.push(std.sys.SocketAddr.from_ip(ip_value, port))
+        }
+    }
+    if sock_addrs.len() > 0 {
+        let raced: Option<std.os.Fd> = try {
+            Option.Some { value: http.dial_race(sock_addrs, deadline)? }
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => fail http.FetchError.Timeout {},
+            err => {
+                let _ = err
+                Option.None
+            },
+        }
+        match raced {
+            .Some(fd) => {
+                if std.tasks.scope_cancelled() {
+                    std.sys.Net.close(move fd) ?? ()
+                    fail http.FetchError.Cancelled {}
+                }
+                return fd
+            },
+            .None => {
+                let after_race: u64 = std.sys.Clock.now()
+                fetch_check_cancel()?
+                if after_race >= deadline {
+                    fail http.FetchError.Timeout {}
+                }
+            },
+        }
+    }
     loop (i: u64 = 0, last: Option<http.FetchError> = Option.None) {
         fetch_check_cancel()?
         if i >= addrs.len() {

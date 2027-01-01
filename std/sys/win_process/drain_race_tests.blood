@@ -521,9 +521,9 @@ test "Windows batch cancel drain captures multi-chunk tails and isolates per-str
     winp_arm_read(mut active[0].child.out_pipe, "drain-test")?
     winp_arm_read(mut active[0].child.err_pipe, "drain-test")?
     assert DrainRaceTest.write_sync(oc, "O")
-    assert DrainRaceTest.write_sync(oc, tail_buf)
+    assert DrainRaceTest.write_sync(oc, tail_buf.view_of())
     assert DrainRaceTest.write_sync(ec, "E")
-    assert DrainRaceTest.write_sync(ec, tail_buf)
+    assert DrainRaceTest.write_sync(ec, tail_buf.view_of())
     assert winp_batch_drain_cancelled_slot(iocp, entries, mut active, 0) is .None
     assert active[0].out.len() == tail_len + 1
     assert active[0].out[0] == 'O'
@@ -556,8 +556,8 @@ test "Windows batch cancel drain captures multi-chunk tails and isolates per-str
     slots[0].child.err_pipe = WinReadPipe {
         handle: ep2, block: eblk2, in_flight: false, closed_eof: false,
     }
-    assert DrainRaceTest.write_sync(oc2, two_chunk)
-    assert DrainRaceTest.write_sync(ec2, two_chunk)
+    assert DrainRaceTest.write_sync(oc2, two_chunk.view_of())
+    assert DrainRaceTest.write_sync(ec2, two_chunk.view_of())
     winp_arm_read(mut slots[0].child.out_pipe, "drain-test")?
     winp_arm_read(mut slots[0].child.err_pipe, "drain-test")?
     let got: u32 = 0
@@ -593,7 +593,7 @@ test "Windows batch cancel drain captures multi-chunk tails and isolates per-str
     exp_child.out_pipe = WinReadPipe {
         handle: xp, block: xblk, in_flight: false, closed_eof: false,
     }
-    assert DrainRaceTest.write_sync(xc, two_chunk)
+    assert DrainRaceTest.write_sync(xc, two_chunk.view_of())
     winp_arm_read(mut exp_child.out_pipe, "drain-test")?
     let xgot: u32 = 0
     assert winp_get_completions(iocp, entries, 1, mut xgot, 2000) != 0
@@ -817,7 +817,7 @@ test "Windows run_batch drains multi-chunk output larger than the 64 KiB pipe bu
         }
         let want_len = payload.len()
         assert want_len == 131_072
-        std.sys.Fs.write_atomic(path, payload)?
+        std.sys.Fs.write_atomic(path, payload.view_of())?
         defer {
             let _ = try {
                 std.sys.Fs.remove(path)?

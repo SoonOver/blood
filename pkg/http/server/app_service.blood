@@ -880,7 +880,10 @@ pub fn serve(port: u16) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } 
 /// owned listener when graceful drain begins. Compiles [[Router]] before binding the socket.
 pub fn serve_with(port: u16, options: ServeOptions, on_tick: |u64| -> TickAction) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, RouteConflict } {
     let router = compile_app()?
-    let listener = listen_on(options.addr, port)?
+    let listener = match options.bind {
+        .Some(bind_addr) => listen_on_addr(bind_addr.with_port(port))?,
+        .None => listen_on(options.addr, port)?,
+    }
     let lraw = listener.borrow().raw_fd()
     let has_native = std.sys.Net.native_fd(listener) is .Some
     let owned: Option<std.os.Fd> = .Some(move listener)

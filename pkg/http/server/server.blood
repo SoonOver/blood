@@ -36,6 +36,8 @@ pub enum BoundAddr {
     /// IPv4 TCP listener (`addr` in host byte order; `port` is the resolved OS-assigned port when
     /// bound with port `0`).
     Tcp { addr: u32, port: u16 },
+    /// IPv6 TCP listener (e.g. `[::1]` or dual-stack `[::]`).
+    Tcp6 { ip: std.sys.Ipv6Addr, port: u16, scope_id: u32 = 0 },
     /// Unix-domain stream socket listener at `path`.
     Unix { path: str },
 }
@@ -44,6 +46,7 @@ pub enum BoundAddr {
 pub fn BoundAddr.port(a: BoundAddr) -> u16 {
     match a {
         BoundAddr.Tcp { addr: _, port } => port,
+        BoundAddr.Tcp6 { ip: _, port, scope_id: _ } => port,
         BoundAddr.Unix { path: _ } => 0u16,
     }
 }
@@ -68,6 +71,8 @@ pub struct ServerConfig {
     pub tick_ms: Option<u64> = Option.None,
     pub drain_ms: u64 = 5000u64,
     pub handshake_timeout_ms: u64 = 10_000u64,
+    /// Bind override (IPv4 or IPv6); its port is replaced by `port`. `None` binds `addr`.
+    pub bind: Option<std.sys.SocketAddr> = Option.None,
 }
 
 priv const SERVER_STATE_READY: u8 = 1u8
@@ -351,10 +356,16 @@ pub fn BoundServer.from_listener(move listener: std.os.Fd, addr: BoundAddr, move
 /// Binds a non-blocking IPv4 TCP listener according to `config` (resolving an ephemeral port when
 /// `config.port == 0`, and requesting `SO_REUSEPORT` when `config.reuseport == true`).
 pub fn BoundServer.bind(move config: ServerConfig) -> (BoundServer, ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd: std.os.Fd = if config.reuseport {
-        listen_reuseport_on(config.addr, config.port)?
-    } else {
-        listen_on(config.addr, config.port)?
+    let fd: std.os.Fd = match config.bind {
+        .Some(bind_addr) => std.sys.Net.listen(
+            bind_addr.with_port(config.port),
+            std.sys.ListenOptions { reuse_port: config.reuseport, backlog: SHARD_BACKLOG },
+        )?,
+        .None => if config.reuseport {
+            listen_reuseport_on(config.addr, config.port)?
+        } else {
+            listen_on(config.addr, config.port)?
+        },
     }
     let nb_err: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -377,8 +388,12 @@ pub fn BoundServer.bind(move config: ServerConfig) -> (BoundServer, ServerHandle
     } else {
         config.port
     }
-    let addr: u32 = config.addr
-    BoundServer.from_listener(move fd, BoundAddr.Tcp { addr, port: bound_port }, move config)
+    let bound: BoundAddr = match config.bind {
+        .Some(std.sys.SocketAddr.V6 { ip, scope_id, .. }) => BoundAddr.Tcp6 { ip, port: bound_port, scope_id },
+        .Some(std.sys.SocketAddr.V4 { ip, .. }) => BoundAddr.Tcp { addr: ip.bits(), port: bound_port },
+        .None => BoundAddr.Tcp { addr: config.addr, port: bound_port },
+    }
+    BoundServer.from_listener(move fd, bound, move config)
 }
 
 /// Binds a non-blocking Unix-domain stream listener at `path`. Serve it with

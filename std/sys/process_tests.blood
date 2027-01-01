@@ -4117,13 +4117,15 @@ test "waitid WNOWAIT pins exited and signaled children unreaped until waitpid" {
                 reset_sigpipe: true,
             },
         )?
-        let sig_pid: i32 = match std.sys.IoChild.detach(move sig_child) {
-            std.Result.Ok { value } => value.to_i32(),
+        let detached: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move sig_child)
+        let sig_pid_u32: u32 = match detached {
+            std.Result.Ok { value } => value,
             std.Result.Err { error: std.sys.IoDetachError { child: leftover, error } } => {
-                std.sys.IoChild.abort(move leftover)
+                leftover.abort()
                 fail error
             },
         }
+        let sig_pid: i32 = sig_pid_u32.to_i32()
         let sig_reaped: bool = false
         defer { if !sig_reaped { waitid_reap_quiet(sig_pid) } }
         let want_sig: std.sys.Exit = std.sys.Exit.Signal { number: 9u8 }
