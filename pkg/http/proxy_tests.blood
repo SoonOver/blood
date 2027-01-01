@@ -91,3 +91,213 @@ test "BoundServer binds IPv6 via ServerConfig.bind" {
         handle.release()
     }
 }
+
+priv layer Exchange.V6Echo: Exchange {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/ok", 1)?
+    }
+
+    fn handle(_meta: RequestMeta, mut _req: Request, _body: CompletedBody) -> Outcome {
+        .Reply(Response.text(200, "v6-hello"))
+    }
+}
+
+priv fn proxy_v6_http_probe(port: u16) -> str needs { std.sys.Net } {
+    let fd: Option<std.os.Fd> = try {
+        Option.Some { value: std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), Option.None)? }
+    } catch {
+        _err => Option.None,
+    }
+    let .Some(client) = fd else { return "dial" }
+    defer std.sys.Net.close_quiet(move client)
+    let sent: Option<std.sys.IoError> = try {
+        std.sys.Net.send(client, b"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if sent is .Some(_) { return "send" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let step: Option<u64> = try {
+            Option.Some { value: std.sys.Net.recv_upto(client, mut buf, 4096u64)? }
+        } catch {
+            _err => Option.None,
+        }
+        match step {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+    }
+    let text: str = std.bytes.to_str(buf.view_of()) ?? ""
+    if text.contains("v6-hello") { "ok" } else { "nope" }
+}
+
+test "BoundServer over IPv6 answers a real HTTP request" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WorkerLane.None, PipeLane.None, SseHub.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {
+            bind: Option.Some(std.sys.SocketAddr.localhost_v6(0u16)),
+            drain_ms: 2_000u64,
+        })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let hc: ServerHandle = handle.share()
+        defer hc.release()
+        scope {
+            let tc = fork {
+                defer hc.shutdown()
+                let dl: u64 = std.sys.Clock.now() + 5_000_000_000u64
+                while !hc.is_ready() && std.sys.Clock.now() < dl {}
+                if !hc.is_ready() { "not-ready" } else { proxy_v6_http_probe(port) }
+            }
+            let so = provide { Exchange.V6Echo, Ticker.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some
+            }
+            let co = std.tasks.Task.join<str, std.tasks.NoError>(move tc).ok() ?? "join"
+            assert so
+            assert co == "ok"
+        }
+    }
+}
+
+priv fn proxy_fake_socks5_server(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let conn: Option<std.os.Fd> = try {
+        Option.Some { value: std.sys.Net.accept(listener)? }
+    } catch {
+        _err => Option.None,
+    }
+    let .Some(fd) = conn else { return "accept" }
+    defer std.sys.Net.close_quiet(move fd)
+    let greeting: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    let g_err: Option<std.sys.IoError> = try {
+        proxy_recv_exact(fd, mut greeting, 3u64)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if g_err is .Some(_) { return "greeting" }
+    if !greeting.view_of().eq([5u8, 1u8, 0u8]) { return "greeting-bytes" }
+    if (try std.sys.Net.send(fd, [5u8, 0u8])) is .Err(_) { return "send-greeting" }
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+    let r_err: Option<std.sys.IoError> = try {
+        proxy_recv_exact(fd, mut req, 10u64)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if r_err is .Some(_) { return "request" }
+    if !req.view_of().eq([5u8, 1u8, 0u8, 1u8, 93u8, 184u8, 216u8, 34u8, 0u8, 80u8]) { return "request-bytes" }
+    if (try std.sys.Net.send(fd, [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0x1fu8, 0x90u8])) is .Err(_) { return "send-reply" }
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let o_err: Option<std.sys.IoError> = try {
+        proxy_recv_exact(fd, mut one, 1u64)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if o_err is .Some(_) { return "payload" }
+    if one.view_of()[0] != 97u8 { return "payload-byte" }
+    if (try std.sys.Net.send(fd, [98u8])) is .Err(_) { return "send-payload" }
+    "ok"
+}
+
+test "socks5_connect completes a live handshake and tunnels bytes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let target: std.sys.SocketAddr = std.sys.SocketAddr.parse("93.184.216.34:80")?
+        scope {
+            let tc = fork { proxy_fake_socks5_server(listener) }
+            let client_ok: bool = try {
+                let fd: std.os.Fd = http.socks5_connect(std.sys.SocketAddr.localhost(port), target)?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, [97u8])?
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+                proxy_recv_exact(fd, mut buf, 1u64)?
+                buf.view_of()[0] == 98u8
+            } catch {
+                _err => false,
+            }
+            let co = std.tasks.Task.join<str, std.tasks.NoError>(move tc).ok() ?? "join"
+            assert client_ok && co == "ok"
+        }
+    }
+}
+
+priv fn proxy_fake_connect_server(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let conn: Option<std.os.Fd> = try {
+        Option.Some { value: std.sys.Net.accept(listener)? }
+    } catch {
+        _err => Option.None,
+    }
+    let .Some(fd) = conn else { return "accept" }
+    defer std.sys.Net.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let done: bool = false
+    while !done {
+        let step: Option<u64> = try {
+            Option.Some { value: std.sys.Net.recv_upto(fd, mut buf, 4096u64 - buf.len())? }
+        } catch {
+            _err => Option.None,
+        }
+        match step {
+            .None => break,
+            .Some(0u64) => break,
+            .Some(_) => (),
+        }
+        let view: [u8] = buf.view_of()
+        let i: u64 = 0u64
+        while i + 3u64 < view.len() {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                done = true
+                break
+            }
+            i += 1
+        }
+    }
+    if !done { return "head" }
+    if !buf.view_of().starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n") { return "request-line" }
+    if (try std.sys.Net.send(fd, b"HTTP/1.1 200 OK\r\n\r\nZ")) is .Err(_) { return "send-head" }
+    let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let o_err: Option<std.sys.IoError> = try {
+        proxy_recv_exact(fd, mut one, 1u64)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if o_err is .Some(_) { return "payload" }
+    if one.view_of()[0] != 99u8 { return "payload-byte" }
+    if (try std.sys.Net.send(fd, [113u8])) is .Err(_) { return "send-payload" }
+    "ok"
+}
+
+test "connect_tunnel completes a live CONNECT and returns leftover bytes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        scope {
+            let tc = fork { proxy_fake_connect_server(listener) }
+            let client_ok: bool = try {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+                defer std.sys.Net.close_quiet(move fd)
+                let leftover: std.bytes.Bytes = http.connect_tunnel(fd, "example.com", 443u16)?
+                if leftover.view_of().eq([90u8]) {
+                    std.sys.Net.send(fd, [99u8])?
+                    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+                    proxy_recv_exact(fd, mut buf, 1u64)?
+                    buf.view_of()[0] == 113u8
+                } else {
+                    false
+                }
+            } catch {
+                _err => false,
+            }
+            let co = std.tasks.Task.join<str, std.tasks.NoError>(move tc).ok() ?? "join"
+            assert client_ok && co == "ok"
+        }
+    }
+}
